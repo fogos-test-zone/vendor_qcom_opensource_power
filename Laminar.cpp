@@ -24,6 +24,7 @@
 
 #include <android-base/file.h>
 #include <android-base/logging.h>
+#include <android-base/properties.h>
 
 
 namespace {
@@ -68,9 +69,64 @@ constexpr int kExpensiveRenderingLeaseMs = 100;
 // causes a few times a second on an idle screen, are not worth a GPU floor.
 constexpr auto kExpensiveStreamGap = std::chrono::milliseconds(50);
 // Input events renew the touch vote about every 100 ms while a finger is down
-constexpr int kInteractionGpuLeaseMs = 150;
+constexpr int kInteractionGpuLeaseMs = 200;
+constexpr int kInteractionCpuLeaseMs = 150;
+// Bound launch boost in case the framework does not send launch-end promptly.
+constexpr int kLaunchLeaseMs = 800;
+// Keep launch floor across the transition reveal after the framework ends Mode::LAUNCH early.
+constexpr int kLaunchReleaseTailMs = 150;
 
-// Discover supported levels once; only floor transitions write sysfs afterward.
+constexpr const char* kTopAppUclampMinPath = "/dev/cpuctl/top-app/cpu.uclamp.min";
+constexpr int kInteractionUclampMinPct = 25;
+constexpr int kLaunchUclampMinPct = 50;
+
+struct CpuClusterConfig {
+    const char* availPath;
+    const char* minFreqPath;
+    int interactionPct;
+    int launchPct;
+};
+
+constexpr CpuClusterConfig kCpuClusters[] = {
+        {
+                "/sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies",
+                "/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq",
+                0,
+                55,
+        },
+        {
+                "/sys/devices/system/cpu/cpufreq/policy6/scaling_available_frequencies",
+                "/sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq",
+                0,
+                60,
+        },
+};
+
+std::vector<int64_t> readSortedFrequencies(const char* path) {
+    std::string contents;
+    if (!android::base::ReadFileToString(path, &contents)) return {};
+
+    std::istringstream input(contents);
+    std::vector<int64_t> frequencies;
+    int64_t frequencyHz;
+    while (input >> frequencyHz) {
+        if (frequencyHz > 0 && frequencyHz <= 10'000'000'000LL) {
+            frequencies.push_back(frequencyHz);
+        }
+    }
+    std::sort(frequencies.begin(), frequencies.end());
+    frequencies.erase(std::unique(frequencies.begin(), frequencies.end()), frequencies.end());
+    return frequencies;
+}
+
+int64_t pickPercentStep(const std::vector<int64_t>& frequencies, int percent) {
+    if (frequencies.empty()) return 0;
+    const int64_t threshold = (frequencies.back() * percent + 99) / 100;
+    const auto it = std::lower_bound(frequencies.begin(), frequencies.end(), threshold);
+    return it != frequencies.end() ? *it : frequencies.back();
+}
+
+// Discover supported GPU levels once; only floor transitions write sysfs afterward.
 const std::vector<int64_t>& gpuStepsHz() {
     static const std::vector<int64_t> steps = [] {
         constexpr const char* paths[] = {
@@ -78,22 +134,8 @@ const std::vector<int64_t>& gpuStepsHz() {
                 "/sys/class/kgsl/kgsl-3d0/devfreq/available_frequencies",
         };
         for (const char* path : paths) {
-            std::string contents;
-            if (!android::base::ReadFileToString(path, &contents)) continue;
-
-            std::istringstream input(contents);
-            std::vector<int64_t> frequencies;
-            int64_t frequencyHz;
-            while (input >> frequencyHz) {
-                // Keep exact driver frequencies, including fractional MHz steps.
-                if (frequencyHz > 0 && frequencyHz <= 10'000'000'000LL) {
-                    frequencies.push_back(frequencyHz);
-                }
-            }
+            auto frequencies = readSortedFrequencies(path);
             if (frequencies.empty()) continue;
-            std::sort(frequencies.begin(), frequencies.end());
-            frequencies.erase(std::unique(frequencies.begin(), frequencies.end()),
-                              frequencies.end());
 
             const int64_t minimum =
                     (static_cast<int64_t>(frequencies.back()) * kGpuMinFloorPercent + 99) / 100;
@@ -108,6 +150,29 @@ const std::vector<int64_t>& gpuStepsHz() {
         return std::vector<int64_t>{0};
     }();
     return steps;
+}
+
+struct CpuClusterSteps {
+    int64_t steps[3] = {0, 0, 0};  // 0=none, 1=interaction, 2=launch
+};
+
+const std::vector<CpuClusterSteps>& cpuClusterSteps() {
+    static const std::vector<CpuClusterSteps> clusters = [] {
+        std::vector<CpuClusterSteps> result;
+        for (const auto& cfg : kCpuClusters) {
+            auto freqs = readSortedFrequencies(cfg.availPath);
+            CpuClusterSteps entry;
+            if (!freqs.empty()) {
+                entry.steps[1] = pickPercentStep(freqs, cfg.interactionPct);
+                entry.steps[2] = pickPercentStep(freqs, cfg.launchPct);
+                LOG(INFO) << cfg.minFreqPath << " steps: interaction=" << entry.steps[1]
+                          << " launch=" << entry.steps[2];
+            }
+            result.push_back(entry);
+        }
+        return result;
+    }();
+    return clusters;
 }
 
 constexpr uint64_t kKeepAll = 0x18;
@@ -140,18 +205,29 @@ std::condition_variable gIdleCv;
 std::unordered_map<LaminarController*, std::chrono::steady_clock::time_point> gIdleDeadlines;
 std::once_flag gIdleThreadOnce;
 
-// The GPU is shared, so the floor is the highest step any session votes for.
+// Shared lease lock for GPU min_freq, CPU cluster min_freq, and top-app uclamp.min.
 struct GpuVote {
     int step;
+    std::chrono::steady_clock::time_point deadline;
+};
+struct CpuVote {
+    int step;
+    int uclampMinPct;
     std::chrono::steady_clock::time_point deadline;
 };
 std::mutex gGpuLock;
 std::condition_variable gGpuCv;
 std::unordered_map<const void*, GpuVote> gGpuVotes;
+std::unordered_map<const void*, CpuVote> gCpuVotes;
 std::once_flag gGpuThreadOnce;
 int gGpuApplied = 0;
 std::string gGpuBaseline;
 bool gGpuWriteFailed = false;
+std::vector<int64_t> gCpuAppliedFreq;
+int gUclampApplied = 0;
+std::vector<std::string> gCpuBaseline;
+std::string gUclampBaseline;
+bool gCpuWriteFailed = false;
 
 // Caller holds gGpuLock. Preserve the pre-existing floor when our last vote ends.
 void applyGpuVoteLocked() {
@@ -180,6 +256,88 @@ void applyGpuVoteLocked() {
     if (top == 0) gGpuBaseline.clear();
 }
 
+bool isBootCompleted() {
+    static std::atomic<bool> completed{false};
+    if (!completed.load(std::memory_order_acquire)) {
+        if (android::base::GetBoolProperty("sys.boot_completed", false)) {
+            completed.store(true, std::memory_order_release);
+        }
+    }
+    return completed.load(std::memory_order_acquire);
+}
+
+bool hasActiveCpuFreqLocked() {
+    return std::any_of(gCpuAppliedFreq.begin(), gCpuAppliedFreq.end(),
+                       [](int64_t freq) { return freq > 0; });
+}
+
+void applyCpuVoteLocked() {
+    if (!isBootCompleted()) return;
+
+    int topStep = 0;
+    int topUclamp = 0;
+    for (const auto& [_, vote] : gCpuVotes) {
+        topStep = std::max(topStep, vote.step);
+        topUclamp = std::max(topUclamp, vote.uclampMinPct);
+    }
+
+    const auto& clusters = cpuClusterSteps();
+    if (gCpuBaseline.size() != clusters.size()) {
+        gCpuBaseline.resize(clusters.size());
+        gCpuAppliedFreq.assign(clusters.size(), 0);
+    }
+    for (size_t i = 0; i < clusters.size(); ++i) {
+        const int64_t targetFreq =
+                (topStep > 0 && topStep < 3) ? clusters[i].steps[topStep] : 0;
+        if (targetFreq == gCpuAppliedFreq[i]) {
+            if (targetFreq == 0) gCpuBaseline[i].clear();
+            continue;
+        }
+        if (gCpuAppliedFreq[i] == 0 && gCpuBaseline[i].empty() &&
+            !android::base::ReadFileToString(kCpuClusters[i].minFreqPath, &gCpuBaseline[i])) {
+            if (!gCpuWriteFailed) PLOG(WARNING) << "Cannot read " << kCpuClusters[i].minFreqPath;
+            gCpuWriteFailed = true;
+            gCpuBaseline[i].clear();
+            continue;
+        }
+        const int64_t baseFreq = std::strtoll(gCpuBaseline[i].c_str(), nullptr, 10);
+        const std::string val = targetFreq == 0
+                ? gCpuBaseline[i]
+                : std::to_string(std::max<int64_t>(targetFreq, baseFreq));
+        if (!android::base::WriteStringToFile(val, kCpuClusters[i].minFreqPath)) {
+            if (!gCpuWriteFailed) PLOG(WARNING) << "Cannot write " << kCpuClusters[i].minFreqPath;
+            gCpuWriteFailed = true;
+            continue;
+        }
+        gCpuWriteFailed = false;
+        gCpuAppliedFreq[i] = targetFreq;
+        if (targetFreq == 0) gCpuBaseline[i].clear();
+    }
+
+    if (topUclamp != gUclampApplied) {
+        if (gUclampApplied == 0 && gUclampBaseline.empty() &&
+            !android::base::ReadFileToString(kTopAppUclampMinPath, &gUclampBaseline)) {
+            if (!gCpuWriteFailed) PLOG(WARNING) << "Cannot read " << kTopAppUclampMinPath;
+            gCpuWriteFailed = true;
+            return;
+        }
+        const int64_t basePct = std::strtoll(gUclampBaseline.c_str(), nullptr, 10);
+        const std::string val = topUclamp == 0
+                ? gUclampBaseline
+                : std::to_string(std::max<int64_t>(topUclamp, basePct));
+        if (!android::base::WriteStringToFile(val, kTopAppUclampMinPath)) {
+            if (!gCpuWriteFailed) PLOG(WARNING) << "Cannot write " << kTopAppUclampMinPath;
+            gCpuWriteFailed = true;
+            return;
+        }
+        gCpuWriteFailed = false;
+        gUclampApplied = topUclamp;
+        if (topUclamp == 0) gUclampBaseline.clear();
+    } else if (topUclamp == 0) {
+        gUclampBaseline.clear();
+    }
+}
+
 void gpuLeaseLoop() {
     std::unique_lock<std::mutex> lock(gGpuLock);
     while (true) {
@@ -188,13 +346,20 @@ void gpuLeaseLoop() {
             if (it->second.deadline <= now) it = gGpuVotes.erase(it);
             else ++it;
         }
+        for (auto it = gCpuVotes.begin(); it != gCpuVotes.end();) {
+            if (it->second.deadline <= now) it = gCpuVotes.erase(it);
+            else ++it;
+        }
         applyGpuVoteLocked();
-        if (gGpuVotes.empty() && gGpuApplied == 0) {
+        applyCpuVoteLocked();
+        if (gGpuVotes.empty() && gGpuApplied == 0 &&
+            gCpuVotes.empty() && !hasActiveCpuFreqLocked() && gUclampApplied == 0) {
             gGpuCv.wait(lock);
         } else {
             // Also retry a failed release; an I/O error must not strand a high floor.
             auto next = now + std::chrono::milliseconds(kGpuLeaseMs);
             for (const auto& [_, vote] : gGpuVotes) next = std::min(next, vote.deadline);
+            for (const auto& [_, vote] : gCpuVotes) next = std::min(next, vote.deadline);
             gGpuCv.wait_until(lock, next);
         }
     }
@@ -213,10 +378,44 @@ void setGpuVote(const void* owner, int step, int leaseMs = kGpuLeaseMs) {
     gGpuCv.notify_one();
 }
 
+void setCpuVote(const void* owner, int step, int uclampMinPct, int leaseMs) {
+    if (!isBootCompleted()) return;
+    std::call_once(gGpuThreadOnce, [] { std::thread(gpuLeaseLoop).detach(); });
+    std::lock_guard<std::mutex> lock(gGpuLock);
+    if (step > 0 || uclampMinPct > 0) {
+        gCpuVotes[owner] = {step, uclampMinPct,
+                            std::chrono::steady_clock::now() +
+                                    std::chrono::milliseconds(leaseMs)};
+    } else {
+        gCpuVotes.erase(owner);
+    }
+    applyCpuVoteLocked();
+    gGpuCv.notify_one();
+}
+
+void capVoteLease(const void* owner, int maxRemainingMs) {
+    if (maxRemainingMs <= 0) {
+        setGpuVote(owner, 0);
+        setCpuVote(owner, 0, 0, 0);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(gGpuLock);
+    const auto cutoff =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(maxRemainingMs);
+    if (auto it = gGpuVotes.find(owner); it != gGpuVotes.end()) {
+        it->second.deadline = std::min(it->second.deadline, cutoff);
+    }
+    if (auto it = gCpuVotes.find(owner); it != gCpuVotes.end()) {
+        it->second.deadline = std::min(it->second.deadline, cutoff);
+    }
+    gGpuCv.notify_one();
+}
+
 const int gExpensiveRenderingOwner = 0;
 std::atomic<bool> gExpensiveRendering = false;
 std::atomic<int64_t> gLastExpensiveFrameNs = 0;
 const int gInteractionOwner = 0;
+const int gLaunchOwner = 0;
 
 }  // namespace
 
@@ -265,6 +464,18 @@ void LaminarController::setExpensiveRendering(bool expected) {
 
 void LaminarController::interaction(int32_t durationMs) {
     setGpuVote(&gInteractionOwner, 1, std::max(durationMs, kInteractionGpuLeaseMs));
+    setCpuVote(&gInteractionOwner, 1, kInteractionUclampMinPct,
+               std::max(durationMs, kInteractionCpuLeaseMs));
+}
+
+void LaminarController::launch(bool active) {
+    if (active) {
+        const int step = static_cast<int>(gpuStepsHz().size()) > 2 ? 2 : 1;
+        setGpuVote(&gLaunchOwner, step, kLaunchLeaseMs);
+        setCpuVote(&gLaunchOwner, 2, kLaunchUclampMinPct, kLaunchLeaseMs);
+    } else {
+        capVoteLease(&gLaunchOwner, kLaunchReleaseTailMs);
+    }
 }
 
 void LaminarController::setThreads(const std::vector<int32_t>& threads) {
@@ -369,6 +580,28 @@ void LaminarController::loadSpike() {
     armIdle();
 }
 
+void LaminarController::raiseGpuFloor(int minStep) {
+    const int maxLevel = static_cast<int>(gpuStepsHz().size()) - 1;
+    if (maxLevel <= 0) return;
+    const int target = std::min(maxLevel, minStep);
+    {
+        std::lock_guard<std::mutex> lock(mLock);
+        mGpuLevel = std::max(mGpuLevel, target);
+        mGpuQuietFrames = 0;
+        setGpuVote(this, mGpuLevel);
+    }
+    armIdle();
+}
+
+void LaminarController::gpuLoadUp() {
+    raiseGpuFloor(1);
+}
+
+void LaminarController::gpuLoadSpike() {
+    const int maxLevel = static_cast<int>(gpuStepsHz().size()) - 1;
+    raiseGpuFloor(std::max(2, maxLevel / 2));
+}
+
 void LaminarController::rebaseline() {
     {
         std::lock_guard<std::mutex> lock(mLock);
@@ -398,6 +631,7 @@ void LaminarController::resetIfIdle() {
     mLastBurstEnd = std::chrono::steady_clock::now();
     mBurstPeak = 0;
     mFloor = 0;
+    mFutileFrames = 0;
     mQuietFrames = 0;
     applyLocked(0);
     mGpuLevel = 0;
@@ -408,6 +642,7 @@ void LaminarController::resetIfIdle() {
 void LaminarController::reset() {
     std::lock_guard<std::mutex> lock(mLock);
     mFloor = 0;
+    mFutileFrames = 0;
     mQuietFrames = 0;
     applyLocked(0);
     mGpuLevel = 0;

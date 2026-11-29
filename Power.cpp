@@ -106,7 +106,6 @@ extern bool setDeviceSpecificBoost(Boost type, int32_t durationMs) __attribute__
      switch(type){
          case Mode::DOUBLE_TAP_TO_WAKE:
          case Mode::LOW_POWER:
-         case Mode::LAUNCH:
          case Mode::DEVICE_IDLE:
          case Mode::DISPLAY_INACTIVE:
          case Mode::AUDIO_STREAMING_LOW_LATENCY:
@@ -116,6 +115,9 @@ extern bool setDeviceSpecificBoost(Boost type, int32_t durationMs) __attribute__
          case Mode::CAMERA_STREAMING_HIGH:
          case Mode::VR:
              LOG(INFO) << "Mode " << static_cast<int32_t>(type) << "Not Supported";
+             break;
+         case Mode::LAUNCH:
+             LaminarController::launch(enabled);
              break;
          case Mode::EXPENSIVE_RENDERING:
              if (is_expensive_rendering_supported()) set_expensive_rendering(enabled);
@@ -146,6 +148,7 @@ extern bool setDeviceSpecificBoost(Boost type, int32_t durationMs) __attribute__
 #endif
 
      switch(type){
+         case Mode::LAUNCH:
          case Mode::EXPENSIVE_RENDERING:
              *_aidl_return = true;
              break;
@@ -189,54 +192,12 @@ extern bool setDeviceSpecificBoost(Boost type, int32_t durationMs) __attribute__
      return ndk::ScopedAStatus::ok();
  }
 
- ndk::ScopedAStatus Power::getCpuHeadroom(const CpuHeadroomParams& cpuHeadroomParams, CpuHeadroomResult* cpuHeadroomResult) {
-     int durationMillis = cpuHeadroomParams.calculationWindowMillis;
-     if(durationMillis > CPU_MAX_DURATION_MS) {
-         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
-     }
-     if(durationMillis < CPU_MIN_DURATION_MS) {
-         durationMillis = CPU_MIN_DURATION_MS;
-     }
-
-     int args[] = { CPU_HEADROOM_TOTAL, durationMillis / 1000 };
-     int headroom = send_perf_get_feedback_extn(VENDOR_FEEDBACK_CPU_HEADROOM, pkg, 2, args);
-     if(headroom < 0) {
-         static bool sCpuLogged = false;
-         if (!sCpuLogged) LOG(ERROR) << "Failed to get CPU headroom";
-         sCpuLogged = true;
-         return ndk::ScopedAStatus::ok();
-     }
-     cpuHeadroomResult->set<CpuHeadroomResult::Tag::globalHeadroom>(static_cast<float>(headroom));
-     return ndk::ScopedAStatus::ok();
+ ndk::ScopedAStatus Power::getCpuHeadroom(const CpuHeadroomParams&, CpuHeadroomResult*) {
+     return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
  }
 
- ndk::ScopedAStatus Power::getGpuHeadroom(const GpuHeadroomParams& gpuHeadroomParams, GpuHeadroomResult* gpuHeadroomResult) {
-     int calculationType = -1;
-     if(gpuHeadroomParams.calculationType == GpuHeadroomParams::CalculationType::MIN) {
-         calculationType = GPU_HEADROOM_MIN;
-     } else if(gpuHeadroomParams.calculationType == GpuHeadroomParams::CalculationType::AVERAGE) {
-         calculationType = GPU_HEADROOM_AVG;
-     } else {
-         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
-     }
-     int durationMillis = gpuHeadroomParams.calculationWindowMillis;
-     if(durationMillis > GPU_MAX_DURATION_MS) {
-         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
-     }
-     if(durationMillis < GPU_MIN_DURATION_MS) {
-         durationMillis = GPU_MIN_DURATION_MS;
-     }
-
-     int args[] = { calculationType, durationMillis / 1000 };
-     int headroom = send_perf_get_feedback_extn(VENDOR_FEEDBACK_GPU_HEADROOM, pkg, 2, args);
-     if(headroom < 0) {
-        static bool sGpuLogged = false;
-        if (!sGpuLogged) LOG(ERROR) << "Failed to get GPU headroom";
-        sGpuLogged = true;
-        return ndk::ScopedAStatus::ok();
-     }
-     gpuHeadroomResult->set<GpuHeadroomResult::Tag::globalHeadroom>(static_cast<float>(headroom));
-     return ndk::ScopedAStatus::ok();
+ ndk::ScopedAStatus Power::getGpuHeadroom(const GpuHeadroomParams&, GpuHeadroomResult*) {
+     return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
  }
 
  ndk::ScopedAStatus Power::createHintSession(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos,
@@ -290,30 +251,39 @@ extern bool setDeviceSpecificBoost(Boost type, int32_t durationMs) __attribute__
   * https://android.googlesource.com/platform/hardware/interfaces/+/refs/heads/main/power/aidl/android/hardware/power
   */
  ndk::ScopedAStatus Power::getSupportInfo(SupportInfo* _aidl_return) {
-     static SupportInfo supportInfo = {
-                                     .usesSessions = true,
-                                     .modes = 0b10001100,
-                                     .boosts = 0b0,
-                                     .sessionHints = 0b1100001111,
-                                     .sessionModes = 0b0011,
-                                     .sessionTags = 0b001111,
-                                     .compositionData = {
-                                             .isSupported = false,
-                                             .disableGpuFences = false,
-                                             .maxBatchSize = 1,
-                                             .alwaysBatch = false,
-                                     },
-                                     .headroom = {
-                                             .isCpuSupported = true,
-                                             .isGpuSupported = true,
-                                             .cpuMinIntervalMillis = 1000,
-                                             .gpuMinIntervalMillis = 1000,
-                                             .cpuMinCalculationWindowMillis = 50,
-                                             .cpuMaxCalculationWindowMillis = CPU_MAX_DURATION_MS,
-                                             .gpuMinCalculationWindowMillis = 50,
-                                             .gpuMaxCalculationWindowMillis = GPU_MAX_DURATION_MS,
-                                             .cpuMaxTidCount = 5,
-                                     }};
+     static const SupportInfo supportInfo = []() {
+         SupportInfo info = {
+                                         .usesSessions = true,
+                                         .modes = 0b11101100,
+                                         .boosts = 0b1,
+                                         .sessionHints = 0b1100001111,
+                                         .sessionModes = 0b0011,
+                                         .sessionTags = 0b001111,
+                                         .compositionData = {
+                                                 .isSupported = false,
+                                                 .disableGpuFences = false,
+                                                 .maxBatchSize = 1,
+                                                 .alwaysBatch = false,
+                                         },
+                                         .headroom = {
+                                                 .isCpuSupported = false,
+                                                 .isGpuSupported = false,
+                                                 .cpuMinIntervalMillis = 1000,
+                                                 .gpuMinIntervalMillis = 1000,
+                                                 .cpuMinCalculationWindowMillis = 50,
+                                                 .cpuMaxCalculationWindowMillis = CPU_MAX_DURATION_MS,
+                                                 .gpuMinCalculationWindowMillis = 50,
+                                                 .gpuMaxCalculationWindowMillis = GPU_MAX_DURATION_MS,
+                                                 .cpuMaxTidCount = 5,
+                                         }};
+#ifdef MODE_EXT
+         bool dttwSupported = false;
+         if (isDeviceSpecificModeSupported(Mode::DOUBLE_TAP_TO_WAKE, &dttwSupported) && dttwSupported) {
+             info.modes |= (1LL << static_cast<int32_t>(Mode::DOUBLE_TAP_TO_WAKE));
+         }
+#endif
+         return info;
+     }();
      // Copy the support object into the binder
      *_aidl_return = supportInfo;
      return ndk::ScopedAStatus::ok();

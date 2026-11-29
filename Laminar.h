@@ -25,6 +25,8 @@ class LaminarController {
     // Touch input: hold a GPU floor briefly so the first frames of a gesture do not wait for the
     // GPU clock to ramp up.
     static void interaction(int32_t durationMs);
+    // App launch: raise GPU floor while activity launch transitions are active.
+    static void launch(bool active);
 
     void setThreads(const std::vector<int32_t>& threads);
     void setTarget(int64_t targetNanos);
@@ -32,11 +34,14 @@ class LaminarController {
     void report(int64_t actualNanos, int64_t cpuNanos = 0, int64_t gpuNanos = 0);
     void loadUp();
     void loadSpike();
+    void gpuLoadUp();
+    void gpuLoadSpike();
     // CPU_LOAD_RESET: the coming work is unknown, start from a baseline floor.
     void rebaseline();
     void reset();
 
   private:
+    void raiseGpuFloor(int minStep);
     void applyLocked(int value);
     void armIdle();
     void resetIfIdle();

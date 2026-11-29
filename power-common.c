@@ -126,9 +126,13 @@ bool is_expensive_rendering_supported() {
 void set_expensive_rendering(bool enabled)
 {
     if (enabled) {
+        if (handleER > 0) {
+            release_request(handleER);
+        }
         handleER = perf_hint_enable(PERF_HINT_EXPENSIVE_RENDERING, 0);
     } else if (handleER > 0) {
         release_request(handleER);
+        handleER = 0;
     }
 }
 
