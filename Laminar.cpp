@@ -257,9 +257,14 @@ void applyGpuVoteLocked() {
 }
 
 bool isBootCompleted() {
+#ifdef POWERHAL_BOOT_COMPLETED_PROP
+    constexpr char kBootCompletedProp[] = POWERHAL_BOOT_COMPLETED_PROP;
+#else
+    constexpr char kBootCompletedProp[] = "sys.boot_completed";
+#endif
     static std::atomic<bool> completed{false};
     if (!completed.load(std::memory_order_acquire)) {
-        if (android::base::GetBoolProperty("sys.boot_completed", false)) {
+        if (android::base::GetBoolProperty(kBootCompletedProp, false)) {
             completed.store(true, std::memory_order_release);
         }
     }

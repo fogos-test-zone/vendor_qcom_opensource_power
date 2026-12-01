@@ -90,6 +90,9 @@ ifneq ($(TARGET_POWERHAL_MODE_EXT),)
 endif
 
 LOCAL_MODULE := android.hardware.power-service
+ifneq ($(TARGET_POWERHAL_BOOT_COMPLETED_PROP),)
+    LOCAL_CPPFLAGS += -DPOWERHAL_BOOT_COMPLETED_PROP=\"$(TARGET_POWERHAL_BOOT_COMPLETED_PROP)\"
+endif
 LOCAL_INIT_RC := android.hardware.power-service.rc
 LOCAL_MODULE_TAGS := optional
 LOCAL_CFLAGS += -Wno-unused-parameter -Wno-unused-variable
